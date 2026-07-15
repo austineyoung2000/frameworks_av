@@ -24,7 +24,9 @@
 
 #include <error/expected_utils.h>
 #include <aidl/android/media/audio/common/AudioStreamType.h>
+#include <android-base/properties.h>
 #include <android/binder_manager.h>
+#include <unistd.h>
 #include <com_android_media_audio.h>
 #include <media/AidlConversionCppNdk.h>
 #include <media/AidlConversionEffect.h>
@@ -178,6 +180,9 @@ status_t EffectsFactoryHalAidl::createEffect(const effect_uuid_t* uuid, int32_t 
     if (uuid == nullptr || effect == nullptr) {
         return BAD_VALUE;
     }
+    if (!mFactory) {
+        return NO_INIT;
+    }
     ALOGV("%s session %d ioId %d", __func__, sessionId, ioId);
 
     AudioUuid aidlUuid =
@@ -211,6 +216,9 @@ status_t EffectsFactoryHalAidl::createEffect(const effect_uuid_t* uuid, int32_t 
 }
 
 status_t EffectsFactoryHalAidl::dumpEffects(int fd) {
+    if (!mFactory) {
+        return NO_INIT;
+    }
     // TODO: b/333803769 improve the effect dump implementation
     RETURN_STATUS_IF_ERROR(mFactory->dump(fd, nullptr, 0));
     return OK;
@@ -396,7 +404,26 @@ void EffectsFactoryHalAidl::filterHalDescriptors(std::vector<Descriptor>& descs)
 // exports from a static library are optimized out unless actually used by
 // the shared library. See EffectsFactoryHalEntry.cpp.
 extern "C" void* createIEffectsFactoryImpl() {
-    return new effect::EffectsFactoryHalAidl(getServiceInstance<IFactory>("default"));
+    if (android::base::GetProperty("ro.product.device", "") != "NX809J") {
+        return new effect::EffectsFactoryHalAidl(getServiceInstance<IFactory>("default"));
+    }
+
+    // NX809J only: do not deadlock audioserver if the declared QTI effect
+    // factory never registers. Boot without effects after a bounded wait.
+    const std::string serviceName = std::string(IFactory::descriptor).append("/default");
+    std::shared_ptr<IFactory> factory;
+    for (int i = 0; i < 12 && !factory; ++i) {
+        AIBinder* binder = AServiceManager_checkService(serviceName.c_str());
+        if (binder != nullptr) {
+            factory = IFactory::fromBinder(ndk::SpAIBinder(binder));
+            if (factory) break;
+        }
+        usleep(500000);
+    }
+    if (!factory) {
+        ALOGW("NX809J: IFactory/default unavailable after wait; booting without audio effects");
+    }
+    return new effect::EffectsFactoryHalAidl(factory);
 }
 
 } // namespace android
